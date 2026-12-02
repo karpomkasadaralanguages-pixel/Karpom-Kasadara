@@ -350,13 +350,31 @@ router.get('/:id/view', requireAuth, requireAssignment, async (req, res, next) =
 });
 
 // ── GET /content/:id/download — admin only ──────────────────────────────────────
-router.get('/:id/download', requireAuth, requireRole('admin'), async (req, res, next) => {
+// Admins can download anything. Students can download only content tagged
+// "Question Paper" that has been assigned to their profile.
+router.get('/:id/download', requireAuth, async (req, res, next) => {
   try {
+    if (req.user.role !== 'admin' && req.user.role !== 'student') {
+      return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Access denied.' } });
+    }
     const content = await prisma.content.findUnique({
       where: { id: req.params.id, deletedAt: null },
-      select: { rawStoragePath: true, title: true }
+      select: { rawStoragePath: true, title: true, contentType: true, status: true }
     });
     if (!content) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Content not found.' } });
+
+    if (req.user.role === 'student') {
+      if (content.contentType !== 'question_paper' || content.status !== 'ready') {
+        return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Only question papers can be downloaded.' } });
+      }
+      const assignment = req.user.profileId && await prisma.contentAssignment.findUnique({
+        where: { contentId_studentId: { contentId: req.params.id, studentId: req.user.profileId } },
+        select: { id: true },
+      });
+      if (!assignment) {
+        return res.status(403).json({ error: { code: 'NOT_ASSIGNED', message: 'This content has not been assigned to you.' } });
+      }
+    }
 
     const signedUrl = await getSignedDownloadUrl(content.rawStoragePath);
     res.json({ signedUrl });

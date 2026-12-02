@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import api from '../api/axios';
 import useAuthStore from '../store/authStore';
 import { CLASS_LEVELS } from './AdminUsersPage';
+import { jsPDF } from 'jspdf';
 import { formatIST } from '../utils/formatTime';
 
 const CATEGORIES = ['Alphabet', 'Grammar', 'Vocabulary', 'Sentences', 'Conversation', 'Culture'];
@@ -54,6 +55,19 @@ function ContentCard({ item, onDelete, onShare, onOpenTeacherShare, onOpenAssign
             <Link to={`/content/${item.id}/view`} className="btn-primary text-xs py-1.5 px-3">
               <span className="font-tamil">காண்</span> / View
             </Link>
+          )}
+          {item.status === 'ready' && user.role === 'student' && item.contentType === 'question_paper' && (
+            <button
+              onClick={async () => {
+                try {
+                  const { data } = await api.get(`/content/${item.id}/download`);
+                  window.location.href = data.signedUrl;
+                } catch (err) { alert(err.response?.data?.error?.message || 'Download failed.'); }
+              }}
+              className="btn-secondary text-xs py-1.5 px-3"
+            >
+              ⬇️ Download
+            </button>
           )}
           {item.status === 'ready' && user.role === 'student' && isSubmittable && (
             <button onClick={() => onOpenSubmit(item)} className="btn-secondary text-xs py-1.5 px-3">
@@ -265,10 +279,48 @@ function AssignModal({ item, onClose }) {
 }
 
 // ── STUDENT: SUBMIT COMPLETED WORK ─────────────────────────────────────────────
+// Shrink a phone photo (often 3–8 MB) to a JPEG that is still readable when a
+// teacher zooms in, so several pages fit comfortably under the upload limit.
+async function photoToJpeg(file, maxSide = 1800, quality = 0.8) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error(`Could not read "${file.name}". Try a JPG or PNG photo.`));
+      i.src = url;
+    });
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return { dataUrl: canvas.toDataURL('image/jpeg', quality), width: canvas.width, height: canvas.height };
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// Several page photos -> one PDF (one photo per page, in the order shown).
+async function photosToPdf(files) {
+  let doc = null;
+  for (const f of files) {
+    const { dataUrl, width, height } = await photoToJpeg(f);
+    if (!doc) doc = new jsPDF({ unit: 'px', format: [width, height], hotfixes: ['px_scaling'] });
+    else doc.addPage([width, height]);
+    doc.addImage(dataUrl, 'JPEG', 0, 0, width, height);
+  }
+  return new File([doc.output('blob')], 'my-work.pdf', { type: 'application/pdf' });
+}
+
+const MAX_SUBMIT_PAGES = 20;
+
 function SubmitWorkModal({ item, onClose }) {
   const [loading, setLoading] = useState(true);
   const [submission, setSubmission] = useState(null);
-  const [file, setFile] = useState(null);
+  const [files, setFiles] = useState([]); // photos (several pages) or a single PDF
+  const [previews, setPreviews] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
@@ -282,18 +334,55 @@ function SubmitWorkModal({ item, onClose }) {
 
   const handleSubmit = async e => {
     e.preventDefault();
-    if (!file) { setError('Please choose a photo or PDF of your completed work.'); return; }
+    if (files.length === 0) { setError('Please add a photo or PDF of your completed work.'); return; }
     setUploading(true); setError('');
     try {
+      // One PDF goes up as-is; several photos are combined into one PDF first.
+      const isPdf = files.length === 1 && files[0].type === 'application/pdf';
+      const upload = isPdf ? files[0] : await photosToPdf(files);
+      if (upload.size > 20 * 1024 * 1024) {
+        throw new Error('The pages are too large to send together (over 20 MB). Remove a few photos or retake them at a lower quality.');
+      }
       const fd = new FormData();
-      fd.append('file', file);
+      fd.append('file', upload);
       const { data } = await api.post(`/content/${item.id}/submit`, fd, { headers: { 'Content-Type': 'multipart/form-data' } });
       setSubmission(data.submission);
-      setFile(null);
+      setFiles([]);
     } catch (err) {
-      setError(err.response?.data?.error?.message || 'Submission failed.');
+      setError(err.response?.data?.error?.message || err.message || 'Submission failed.');
     } finally { setUploading(false); }
   };
+
+  // Thumbnails for the chosen photos (revoked when the list changes).
+  useEffect(() => {
+    const urls = files.map(f => (f.type.startsWith('image/') ? URL.createObjectURL(f) : null));
+    setPreviews(urls);
+    return () => urls.forEach(u => u && URL.revokeObjectURL(u));
+  }, [files]);
+
+  const addFiles = e => {
+    const picked = Array.from(e.target.files || []);
+    e.target.value = ''; // let the same photo be picked again
+    if (!picked.length) return;
+    setError('');
+    const hasPdf = picked.some(f => f.type === 'application/pdf') || files.some(f => f.type === 'application/pdf');
+    if (hasPdf && (files.length + picked.length > 1)) {
+      setError('A PDF can only be sent on its own. Send photos together, or one PDF.');
+      return;
+    }
+    if (files.length + picked.length > MAX_SUBMIT_PAGES) {
+      setError(`You can send up to ${MAX_SUBMIT_PAGES} pages at a time.`);
+      return;
+    }
+    setFiles(f => [...f, ...picked]);
+  };
+  const removeFile = i => setFiles(f => f.filter((_, idx) => idx !== i));
+  const moveFile = (i, d) => setFiles(f => {
+    const j = i + d;
+    if (j < 0 || j >= f.length) return f;
+    const next = [...f]; [next[i], next[j]] = [next[j], next[i]];
+    return next;
+  });
 
   const handleDelete = async () => {
     if (!window.confirm('Delete this submission? This cannot be undone.')) return;
@@ -348,17 +437,46 @@ function SubmitWorkModal({ item, onClose }) {
               <form onSubmit={handleSubmit} className="space-y-3">
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">
-                    {submission ? 'Replace with a new file' : 'Photo or PDF of your completed work'}
+                    {submission ? 'Replace with new pages' : 'Photos or PDF of your completed work'}
                   </label>
                   <input
-                    type="file" accept=".pdf,image/*"
-                    onChange={e => setFile(e.target.files[0])}
+                    type="file" accept=".pdf,image/*" multiple onChange={addFiles}
                     className="block w-full text-sm text-gray-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-sm file:bg-primary-50 file:text-primary-800 hover:file:bg-primary-100 cursor-pointer"
                   />
-                  <p className="text-xs text-gray-400 mt-1">Fill it in, then take a photo or scan it. Max 20 MB.</p>
+                  <p className="text-xs text-gray-400 mt-1">
+                    Wrote on several pages? Add one photo per page — tap the box again to add more. They are sent together as one document, in the order shown.
+                  </p>
                 </div>
-                <button type="submit" disabled={uploading || !file} className="btn-primary w-full">
-                  {uploading ? 'Submitting...' : submission ? 'Submit Again' : 'Submit Completed Work'}
+
+                {files.length > 0 && (
+                  <ul className="space-y-2">
+                    {files.map((f, i) => (
+                      <li key={`${f.name}-${i}`} className="flex items-center gap-3 p-2 border border-gray-200 rounded-lg">
+                        {previews[i]
+                          ? <img src={previews[i]} alt="" className="w-12 h-12 object-cover rounded" />
+                          : <div className="w-12 h-12 rounded bg-gray-100 flex items-center justify-center text-xl">📄</div>}
+                        <div className="flex-1 min-w-0">
+                          <div className="text-sm font-medium text-gray-800">{f.type === 'application/pdf' ? 'PDF' : `Page ${i + 1}`}</div>
+                          <div className="text-xs text-gray-400 truncate">{f.name}</div>
+                        </div>
+                        {files.length > 1 && (
+                          <div className="flex flex-col">
+                            <button type="button" onClick={() => moveFile(i, -1)} disabled={i === 0} className="text-xs text-gray-500 disabled:opacity-30 px-1">▲</button>
+                            <button type="button" onClick={() => moveFile(i, 1)} disabled={i === files.length - 1} className="text-xs text-gray-500 disabled:opacity-30 px-1">▼</button>
+                          </div>
+                        )}
+                        <button type="button" onClick={() => removeFile(i)} className="text-red-500 hover:text-red-700 text-lg px-1" title="Remove">×</button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <button type="submit" disabled={uploading || files.length === 0} className="btn-primary w-full">
+                  {uploading
+                    ? 'Preparing & sending...'
+                    : submission
+                      ? 'Submit Again'
+                      : files.length > 1 ? `Submit ${files.length} Pages` : 'Submit Completed Work'}
                 </button>
               </form>
             </>
